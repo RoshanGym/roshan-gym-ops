@@ -11,6 +11,7 @@ let state = {
   currentUser: null,
   staff: [],
   products: [],
+  suppliers: [],
   section: 'tasks',
   modal: null,
   loaded: {requests:false, tasks:false, sales:false, members:false, staff:false, products:false},
@@ -130,6 +131,15 @@ const SUPPLIERS = [
   {key:'juanwhey', name:'Juanwhey Supplements', contact:'Rochelle Agdan', phone:'09668661382', payTo:'Juanwhey Suplement Consumer Goods Trading', items:'Supplements'},
   {key:'gears', name:'Gears Management System', contact:'Bryan Giray', phone:'', payTo:'Bryan Giray', items:'Key fob'},
 ];
+
+function mapSupplier(s){ return {key:s.key, name:s.name, contact:s.contact||'', phone:s.phone||'', payTo:s.pay_to||'', items:s.items||'', active:s.active!==false, createdBy:s.created_by||''}; }
+function applySuppliers(list){
+  state.suppliers = (list||[]).map(mapSupplier);
+  // Keep SUPPLIERS (used by every PO / Petty Cash supplier dropdown) in sync
+  // with the ACTIVE suppliers, so all existing code keeps working unchanged.
+  SUPPLIERS.length = 0;
+  state.suppliers.filter(s=>s.active).forEach(s=>SUPPLIERS.push({key:s.key, name:s.name, contact:s.contact, phone:s.phone, payTo:s.payTo, items:s.items}));
+}
 
 function branchPrefix(code){ const b = BRANCHES.find(x=>x.code===code); return b ? b.prefix : 'PO'; }
 function productsForSupplierKey(key){
@@ -259,6 +269,10 @@ async function loadAll(){
     // Sales targets power the actual-vs-target charts. Load separately so a
     // missing table (before its migration runs) doesn't break the whole app.
     try{ const t = await apiGet('/api/sales/targets'); state.targets = t.targets||[]; }catch(e){ state.targets = []; }
+    // Suppliers directory (shared, DB-backed). Falls back to the built-in list
+    // if the table/route isn't there yet (before the migration runs).
+    try{ const sup = await apiGet('/api/suppliers'); applySuppliers(sup.suppliers); }
+    catch(e){ if(!state.suppliers.length) state.suppliers = SUPPLIERS.map(s=>({...s, active:true})); }
   }catch(e){
     // Could be an expired session — but could also be a real server error
     // (e.g. a pending database migration). Surface it on the login screen
@@ -5844,13 +5858,110 @@ function renderPricelistModal(modal){
 }
 
 function renderSuppliersModal(modal){
+  const canManage = curRole()==='Admin' || accessTier(curRole())==='SuperAdmin';
   const head=document.createElement('div'); head.className='modal-head'; head.innerHTML='<h2 style="font-size:16px;">Suppliers directory</h2>'; head.appendChild(closeBtn()); modal.appendChild(head);
+
+  const list = (state.suppliers && state.suppliers.length) ? state.suppliers : SUPPLIERS.map(s=>({...s, active:true}));
+  const editKey = state.modal.editKey || null;
+  async function reloadSuppliers(){ try{ const sup = await apiGet('/api/suppliers'); applySuppliers(sup.suppliers); }catch(e){ alert(e.message); } }
+
   const scroll = document.createElement('div'); scroll.style.cssText='overflow-x:auto;';
-  const table = document.createElement('table'); table.className='simple'; table.style.minWidth='560px';
-  table.innerHTML = `<thead><tr><th>Supplier</th><th>Contact</th><th>Phone</th><th>Check payable to</th><th>Usually orders</th></tr></thead>` +
-    '<tbody>' + SUPPLIERS.map(s=>`<tr><td>${escapeHtml(s.name)}</td><td>${escapeHtml(s.contact||'—')}</td><td>${escapeHtml(s.phone||'—')}</td><td>${escapeHtml(s.payTo)}</td><td>${escapeHtml(s.items)}</td></tr>`).join('') + '</tbody>';
-  scroll.appendChild(table);
-  modal.appendChild(scroll);
+  const table = document.createElement('table'); table.className='simple'; table.style.minWidth='640px';
+  const cols = canManage
+    ? '<th>Supplier</th><th>Contact</th><th>Phone</th><th>Check payable to</th><th>Usually orders</th><th>Status</th><th></th>'
+    : '<th>Supplier</th><th>Contact</th><th>Phone</th><th>Check payable to</th><th>Usually orders</th>';
+  table.innerHTML = `<thead><tr>${cols}</tr></thead>`;
+  const tbody = document.createElement('tbody');
+  const shown = canManage
+    ? list.slice().sort((a,b)=> (a.active===b.active ? a.name.localeCompare(b.name) : a.active ? -1 : 1))
+    : list.filter(s=>s.active).slice().sort((a,b)=>a.name.localeCompare(b.name));
+
+  shown.forEach(s=>{
+    const tr = document.createElement('tr');
+    if(canManage && editKey===s.key){
+      tr.innerHTML = `
+        <td><input class="sup-e-name" value="${escapeHtml(s.name)}" style="width:150px;"></td>
+        <td><input class="sup-e-contact" value="${escapeHtml(s.contact||'')}" style="width:120px;"></td>
+        <td><input class="sup-e-phone" value="${escapeHtml(s.phone||'')}" style="width:110px;"></td>
+        <td><input class="sup-e-payto" value="${escapeHtml(s.payTo||'')}" style="width:150px;"></td>
+        <td><input class="sup-e-items" value="${escapeHtml(s.items||'')}" style="width:180px;"></td>
+        <td>${s.active?'<span class="badge ok">Active</span>':'<span class="badge neutral">Inactive</span>'}</td>`;
+      const td = document.createElement('td'); td.style.cssText='display:flex;gap:6px;flex-wrap:wrap;';
+      const saveBtn = document.createElement('button'); saveBtn.className='btn sm primary'; saveBtn.textContent='Save';
+      saveBtn.onclick = async ()=>{
+        const name=tr.querySelector('.sup-e-name').value.trim();
+        if(!name){ alert('Supplier name is required.'); return; }
+        saveBtn.disabled=true; saveBtn.textContent='Saving…';
+        try{
+          await apiPut('/api/suppliers', {key:s.key, name,
+            contact: tr.querySelector('.sup-e-contact').value.trim(),
+            phone: tr.querySelector('.sup-e-phone').value.trim(),
+            payTo: tr.querySelector('.sup-e-payto').value.trim(),
+            items: tr.querySelector('.sup-e-items').value.trim()});
+          await reloadSuppliers(); state.modal={type:'suppliers'}; render();
+        }catch(e){ alert(e.message); saveBtn.disabled=false; saveBtn.textContent='Save'; }
+      };
+      const cancelBtn = document.createElement('button'); cancelBtn.className='btn sm ghost'; cancelBtn.textContent='Cancel';
+      cancelBtn.onclick = ()=>{ state.modal={type:'suppliers'}; render(); };
+      td.appendChild(saveBtn); td.appendChild(cancelBtn); tr.appendChild(td);
+    } else {
+      tr.innerHTML = `
+        <td>${escapeHtml(s.name)}</td>
+        <td>${escapeHtml(s.contact||'—')}</td>
+        <td>${escapeHtml(s.phone||'—')}</td>
+        <td>${escapeHtml(s.payTo||'—')}</td>
+        <td>${escapeHtml(s.items||'—')}</td>
+        ${canManage ? `<td>${s.active?'<span class="badge ok">Active</span>':'<span class="badge neutral">Inactive</span>'}</td>` : ''}`;
+      if(canManage){
+        const td = document.createElement('td'); td.style.cssText='display:flex;gap:6px;flex-wrap:wrap;';
+        const editBtn = document.createElement('button'); editBtn.className='btn sm'; editBtn.textContent='Edit';
+        editBtn.onclick = ()=>{ state.modal={type:'suppliers', editKey:s.key}; render(); };
+        td.appendChild(editBtn);
+        const toggleBtn = document.createElement('button'); toggleBtn.className='btn sm ghost'; toggleBtn.textContent = s.active?'Remove':'Reactivate';
+        toggleBtn.onclick = async ()=>{
+          if(s.active && !confirm('Remove "'+s.name+'" from the active supplier list? It stays on past POs and can be reactivated later.')) return;
+          toggleBtn.disabled=true;
+          try{ await apiPut('/api/suppliers', {key:s.key, active:!s.active}); await reloadSuppliers(); state.modal={type:'suppliers'}; render(); }
+          catch(e){ alert(e.message); toggleBtn.disabled=false; }
+        };
+        td.appendChild(toggleBtn); tr.appendChild(td);
+      }
+    }
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody); scroll.appendChild(table); modal.appendChild(scroll);
+
+  if(!canManage) return;
+  modal.appendChild(divider());
+  const addWrap = document.createElement('div');
+  addWrap.innerHTML = `
+    <h3 style="font-size:12px;color:var(--ink-2);margin-bottom:10px;letter-spacing:.03em;">Add new supplier</h3>
+    <div class="form-grid">
+      <div class="field full"><label>Supplier name *</label><input id="sup-name" placeholder="e.g. ABC Trading"></div>
+      <div class="field"><label>Contact person</label><input id="sup-contact" placeholder="e.g. Juan Dela Cruz"></div>
+      <div class="field"><label>Phone</label><input id="sup-phone" placeholder="e.g. 09171234567"></div>
+      <div class="field full"><label>Check payable to</label><input id="sup-payto" placeholder="Name on the check / payee"></div>
+      <div class="field full"><label>Usually orders (items)</label><input id="sup-items" placeholder="e.g. Bottled water / Supplements"></div>
+    </div>
+    <div id="sup-error"></div>`;
+  modal.appendChild(addWrap);
+  const row = document.createElement('div'); row.className='action-row';
+  const b = document.createElement('button'); b.className='btn primary'; b.textContent='Add supplier';
+  b.onclick = async ()=>{
+    const name = document.getElementById('sup-name').value.trim();
+    const errEl = document.getElementById('sup-error'); errEl.innerHTML='';
+    if(!name){ errEl.innerHTML='<div class="notice err">Enter a supplier name.</div>'; return; }
+    b.disabled=true; b.textContent='Saving…';
+    try{
+      await apiPost('/api/suppliers', {name,
+        contact: document.getElementById('sup-contact').value.trim(),
+        phone: document.getElementById('sup-phone').value.trim(),
+        payTo: document.getElementById('sup-payto').value.trim(),
+        items: document.getElementById('sup-items').value.trim()});
+      await reloadSuppliers(); state.modal={type:'suppliers'}; render();
+    }catch(e){ errEl.innerHTML=`<div class="notice err">${escapeHtml(e.message)}</div>`; b.disabled=false; b.textContent='Add supplier'; }
+  };
+  row.appendChild(b); modal.appendChild(row);
 }
 
 // ============ REPOSITORY ============
