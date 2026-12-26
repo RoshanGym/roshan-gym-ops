@@ -6128,7 +6128,13 @@ function renderRetention(el){
   // --- controls ---
   const dueMonths=(S.dueMonths||[]).filter(m=>S.due[m]);
   if(!dueMonths.length){ const d=document.createElement('div'); d.className='empty'; d.textContent='Not enough months yet to compute renewals — import at least two consecutive months.'; el.appendChild(d); return; }
-  if(!state.retMonth||!dueMonths.includes(state.retMonth)) state.retMonth=dueMonths[dueMonths.length-1];
+  // Default to the most recent month that is already in the past — future expiry
+  // months (e.g. annual plans expiring next year) exist in the list but their
+  // renewal window hasn't opened yet, so they'd misleadingly read 0%.
+  const nowKey=(()=>{ const d=new Date(); return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0'); })();
+  const pastDue=dueMonths.filter(m=>m<=nowKey);
+  const defDue=(pastDue.length?pastDue:dueMonths);
+  if(!state.retMonth||!dueMonths.includes(state.retMonth)) state.retMonth=defDue[defDue.length-1];
   const branches=['All',...(S.branches||[])];
   if(!state.retBranch||!branches.includes(state.retBranch)) state.retBranch='All';
 
