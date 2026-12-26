@@ -6193,29 +6193,30 @@ function drawRetentionChart(canvas, agg, services){
 }
 
 function renderRetentionImportModal(modal){
+  const data = state.modal; // {type, branch, rows, fileName} — `modal` is the DOM container
   const head=document.createElement('div'); head.className='modal-head';
-  head.innerHTML=`<h2 style="font-size:16px;">Import to <span style="color:var(--red-ink)">${modal.branch}</span></h2>`;
+  head.innerHTML=`<h2 style="font-size:16px;">Import to <span style="color:var(--red-ink)">${data.branch}</span></h2>`;
   head.appendChild(closeBtn()); modal.appendChild(head);
   const n=document.createElement('div'); n.className='notice';
-  n.innerHTML=`Importing <strong>${modal.rows.length}</strong> rows from <strong>${escapeHtml(modal.fileName)}</strong>, all tagged as <strong>${modal.branch}</strong>. Make sure this file was exported with the <strong>${modal.branch}</strong> branch selected in Gears.`;
+  n.innerHTML=`Importing <strong>${data.rows.length}</strong> rows from <strong>${escapeHtml(data.fileName)}</strong>, all tagged as <strong>${data.branch}</strong>. Make sure this file was exported with the <strong>${data.branch}</strong> branch selected in Gears.`;
   modal.appendChild(n);
   const tbl=document.createElement('table'); tbl.className='simple'; tbl.style.cssText='width:100%;margin-top:8px;';
   tbl.innerHTML=`<thead><tr><th>Membership/Class</th><th style="text-align:right">Payment</th></tr></thead><tbody>${
-    modal.rows.slice(0,5).map(r=>`<tr><td>${escapeHtml(String(r.membershipClass).slice(0,60))}</td><td style="text-align:right">${escapeHtml(String(r.payment||''))}</td></tr>`).join('')
+    data.rows.slice(0,5).map(r=>`<tr><td>${escapeHtml(String(r.membershipClass).slice(0,60))}</td><td style="text-align:right">${escapeHtml(String(r.payment||''))}</td></tr>`).join('')
   }</tbody>`;
   modal.appendChild(tbl);
   const errWrap=document.createElement('div'); errWrap.id='ret-imp-err'; modal.appendChild(errWrap);
   const row=document.createElement('div'); row.className='action-row'; row.style.marginTop='12px';
   const cancel=document.createElement('button'); cancel.className='btn ghost'; cancel.type='button'; cancel.textContent='Cancel';
   cancel.onclick=()=>{ state.modal=null; render(); };
-  const go=document.createElement('button'); go.className='btn primary'; go.type='button'; go.textContent=`Import ${modal.rows.length} rows`;
+  const go=document.createElement('button'); go.className='btn primary'; go.type='button'; go.textContent=`Import ${data.rows.length} rows`;
   go.onclick=async()=>{
     go.disabled=true; cancel.disabled=true; go.textContent='Importing…';
     try{
-      const res=await apiPost('/api/retention/import',{branch:modal.branch,rows:modal.rows});
+      const res=await apiPost('/api/retention/import',{branch:data.branch,rows:data.rows});
       state.modal=null; state.retention=null; render();
       await loadRetention(); render();
-      const msg=`Imported ${res.inserted} new ${modal.branch} rows (${res.duplicatesIgnored} duplicates skipped).`;
+      const msg=`Imported ${res.inserted} new ${data.branch} rows (${res.duplicatesIgnored} duplicates skipped).`;
       const flash=document.getElementById('ret-imp-status'); if(flash) flash.innerHTML=`<span style="color:var(--green-ink,#3fb950)">${escapeHtml(msg)}</span>`;
     }catch(e){ document.getElementById('ret-imp-err').innerHTML=`<div class="notice err">${escapeHtml(e.message)}</div>`; go.disabled=false; cancel.disabled=false; go.textContent='Try again'; }
   };
