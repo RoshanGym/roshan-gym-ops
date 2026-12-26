@@ -4,6 +4,7 @@ const SECTIONS = [
   {key:'pettycash', label:'Petty cash', sub:'Reimbursements for staff, tracked end to end.'},
   {key:'potracker', label:'PO tracker', sub:'PO, check payment, and delivery receipt matched automatically.'},
   {key:'sales', label:'Sales Dashboard', sub:'Revenue reports, targets, and admin performance.'},
+  {key:'retention', label:'Retention Tracker', sub:'Renewals, retention rate, and upgrades by branch and service.'},
   {key:'membership', label:'Membership tracker', sub:'Active, expiring, and expired memberships.'},
 ];
 
@@ -447,6 +448,7 @@ function renderContent(){
     return renderSales(el);
   }
   if(state.section==='membership') return renderMembership(el);
+  if(state.section==='retention') return renderRetention(el);
   if(state.section==='repository'){ state.section='potracker'; return renderPoTracker(el); }
 }
 
@@ -6032,6 +6034,192 @@ function renderModal(){
   if(state.modal.type==='newMember') return renderNewMemberModal(modal);
   if(state.modal.type==='renewMember') return renderRenewMemberModal(modal);
   if(state.modal.type==='editMember') return renderEditMemberModal(modal);
+  if(state.modal.type==='retentionImport') return renderRetentionImportModal(modal);
+}
+
+// ============ RETENTION TRACKER ============
+async function loadRetention(){
+  try{ state.retention = await apiGet('/api/retention/summary'); }
+  catch(e){ state.retention = { error: e.message }; }
+}
+
+async function parseRetentionFile(file){
+  if(typeof XLSX==='undefined') throw new Error('The spreadsheet library did not load. Refresh the page and try again.');
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, {type:'array', cellDates:true});
+  const sheet = wb.Sheets[wb.SheetNames[0]];
+  const raw = XLSX.utils.sheet_to_json(sheet, {defval:''});
+  if(!raw.length) throw new Error('No rows found in the first sheet of that file.');
+  const pad=n=>String(n).padStart(2,'0');
+  const stamp=v=> (v instanceof Date)
+    ? `${v.getFullYear()}-${pad(v.getMonth()+1)}-${pad(v.getDate())} ${pad(v.getHours())}:${pad(v.getMinutes())}`
+    : (v==null?'':String(v));
+  const pick=(row,want)=>{ const k=Object.keys(row).find(h=>String(h).trim().toLowerCase()===want); return k?row[k]:''; };
+  const rows = raw.map(r=>({
+    date: stamp(pick(r,'date')),
+    membershipClass: pick(r,'membership/class'),
+    item: pick(r,'item'),
+    payment: pick(r,'payment'),
+  })).filter(r=>String(r.membershipClass||'').trim());
+  if(!rows.length) throw new Error('No “Membership/Class” column found — is this the Gears Sales Module Report?');
+  return rows;
+}
+
+function retMonthLabel(m){ const p=String(m).split('-'); return (MONTH_NAMES[Number(p[1])-1]||m)+' '+p[0]; }
+
+// aggregate a due-month tree (branch -> service -> {due,renewed,upgrades,churn}) for one branch or All
+function retAggDue(tree, branch){
+  const brs = branch==='All' ? Object.keys(tree||{}) : [branch];
+  const services={}; const total={due:0,renewed:0,upgrades:0,churn:0};
+  brs.forEach(br=>{ const svcs=(tree||{})[br]||{}; Object.keys(svcs).forEach(svc=>{
+    services[svc]=services[svc]||{due:0,renewed:0,upgrades:0,churn:0};
+    ['due','renewed','upgrades','churn'].forEach(k=>{ services[svc][k]+=(svcs[svc][k]||0); total[k]+=(svcs[svc][k]||0); });
+  });});
+  return {services,total};
+}
+function retAggSub(tree, branch){
+  const brs = branch==='All' ? Object.keys(tree||{}) : [branch];
+  const total={count:0,amount:0,newCount:0,renewalCount:0,upgradeCount:0};
+  brs.forEach(br=>{ const svcs=(tree||{})[br]||{}; Object.keys(svcs).forEach(svc=>{
+    ['count','amount','newCount','renewalCount','upgradeCount'].forEach(k=>{ total[k]+=(svcs[svc][k]||0); });
+  });});
+  return total;
+}
+
+function renderRetention(el){
+  if(!state.retention){ el.innerHTML='<div class="empty">Loading retention…</div>'; loadRetention().then(render); return; }
+  const S = state.retention;
+
+  // --- import card ---
+  const imp=document.createElement('div'); imp.className='card';
+  imp.innerHTML = `
+    <h2 style="font-size:15px;margin:0 0 6px;">Import availments</h2>
+    <div class="hint" style="margin-bottom:10px;">In Gears, switch to a branch and export the “Sales Module Report”, then import it here. The branch is set by which button you use — the export file doesn’t contain it.</div>
+    <div class="action-row" style="gap:8px;flex-wrap:wrap;">
+      <button class="btn primary" id="ret-imp-mnl" type="button">Import Manila file</button>
+      <button class="btn primary" id="ret-imp-mbn" type="button">Import Malabon file</button>
+    </div>
+    <input id="ret-file" type="file" accept=".xlsx,.xls,.csv" style="display:none;">
+    <div id="ret-imp-status" class="hint" style="margin-top:8px;"></div>`;
+  el.appendChild(imp);
+  const fileInput=imp.querySelector('#ret-file'); let pend=null;
+  const st=imp.querySelector('#ret-imp-status');
+  imp.querySelector('#ret-imp-mnl').onclick=()=>{ pend='Manila'; fileInput.value=''; fileInput.click(); };
+  imp.querySelector('#ret-imp-mbn').onclick=()=>{ pend='Malabon'; fileInput.value=''; fileInput.click(); };
+  fileInput.onchange=async(e)=>{
+    const f=e.target.files[0]; if(!f||!pend) return;
+    st.textContent='Reading '+f.name+'…';
+    try{ const rows=await parseRetentionFile(f); st.textContent=''; state.modal={type:'retentionImport',branch:pend,rows,fileName:f.name}; render(); }
+    catch(err){ st.innerHTML=`<span style="color:var(--red-ink)">${escapeHtml(err.message)}</span>`; }
+  };
+
+  if(S.error){ const e=document.createElement('div'); e.className='notice err'; e.textContent='Could not load retention data: '+S.error; el.appendChild(e); return; }
+
+  // --- data summary line ---
+  const flags=S.dataFlags||{};
+  const note=document.createElement('div'); note.className='notice';
+  note.innerHTML = `<strong>${S.totals.subscriptions}</strong> subscriptions · <strong>${S.totals.members}</strong> members · ${S.rowCount} availment rows`
+    + (flags['nov-decoded']?` · ${flags['nov-decoded']} Nov dates auto-decoded`:'')
+    + (flags['undecodable']?` · <span style="color:var(--red-ink)">${flags['undecodable']} rows with unreadable dates</span>`:'');
+  el.appendChild(note);
+
+  if(!S.months||!S.months.length){ const d=document.createElement('div'); d.className='empty'; d.textContent='No data yet — import a branch file above to get started.'; el.appendChild(d); return; }
+
+  // --- controls ---
+  const dueMonths=(S.dueMonths||[]).filter(m=>S.due[m]);
+  if(!dueMonths.length){ const d=document.createElement('div'); d.className='empty'; d.textContent='Not enough months yet to compute renewals — import at least two consecutive months.'; el.appendChild(d); return; }
+  if(!state.retMonth||!dueMonths.includes(state.retMonth)) state.retMonth=dueMonths[dueMonths.length-1];
+  const branches=['All',...(S.branches||[])];
+  if(!state.retBranch||!branches.includes(state.retBranch)) state.retBranch='All';
+
+  const ctl=document.createElement('div'); ctl.style.cssText='display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin:14px 0;';
+  ctl.innerHTML = `
+    <label class="hint">Renewals due in&nbsp;
+      <select id="ret-month">${dueMonths.map(m=>`<option value="${m}" ${m===state.retMonth?'selected':''}>${retMonthLabel(m)}</option>`).join('')}</select>
+    </label>
+    <label class="hint">Branch&nbsp;
+      <select id="ret-branch">${branches.map(b=>`<option ${b===state.retBranch?'selected':''}>${b}</option>`).join('')}</select>
+    </label>`;
+  el.appendChild(ctl);
+  ctl.querySelector('#ret-month').onchange=(e)=>{ state.retMonth=e.target.value; renderContent(); };
+  ctl.querySelector('#ret-branch').onchange=(e)=>{ state.retBranch=e.target.value; renderContent(); };
+
+  // --- KPI row ---
+  const agg=retAggDue(S.due[state.retMonth], state.retBranch);
+  const rate=agg.total.due?Math.round(100*agg.total.renewed/agg.total.due):0;
+  const kpi=document.createElement('div'); kpi.className='card';
+  kpi.innerHTML = `<div style="display:flex;gap:28px;flex-wrap:wrap;align-items:baseline;">
+    <div><div style="font-size:30px;font-weight:700;line-height:1;">${rate}%</div><div class="hint" style="margin-top:4px;">Retention · ${retMonthLabel(state.retMonth)} · ${state.retBranch}</div></div>
+    <div><div style="font-size:22px;font-weight:600;">${agg.total.renewed}/${agg.total.due}</div><div class="hint">Renewed / due</div></div>
+    <div><div style="font-size:22px;font-weight:600;">${agg.total.upgrades}</div><div class="hint">Upgrades</div></div>
+    <div><div style="font-size:22px;font-weight:600;">${agg.total.churn}</div><div class="hint">Not renewed</div></div>
+  </div>`;
+  el.appendChild(kpi);
+
+  // --- retention by service table + chart ---
+  const svcList=(S.services||[]).filter(s=>agg.services[s]);
+  const tcard=document.createElement('div'); tcard.className='card';
+  tcard.innerHTML = `<h2 style="font-size:14px;margin:0 0 8px;">Retention by service — ${retMonthLabel(state.retMonth)} (${state.retBranch})</h2>
+    <table class="simple" style="width:100%;"><thead><tr><th>Service</th><th style="text-align:right">Due</th><th style="text-align:right">Renewed</th><th style="text-align:right">Rate</th><th style="text-align:right">Upgrades</th><th style="text-align:right">Lost</th></tr></thead>
+    <tbody>${svcList.map(s=>{const c=agg.services[s];const r=c.due?Math.round(100*c.renewed/c.due):0;return `<tr><td>${escapeHtml(s)}</td><td style="text-align:right">${c.due}</td><td style="text-align:right">${c.renewed}</td><td style="text-align:right">${r}%</td><td style="text-align:right">${c.upgrades}</td><td style="text-align:right">${c.churn}</td></tr>`;}).join('')}
+    <tr style="font-weight:700;border-top:2px solid rgba(255,255,255,.18)"><td>Total</td><td style="text-align:right">${agg.total.due}</td><td style="text-align:right">${agg.total.renewed}</td><td style="text-align:right">${rate}%</td><td style="text-align:right">${agg.total.upgrades}</td><td style="text-align:right">${agg.total.churn}</td></tr></tbody></table>
+    <div style="height:230px;margin-top:16px;"><canvas id="ret-chart"></canvas></div>`;
+  el.appendChild(tcard);
+
+  // --- subscriptions by month ---
+  const sc=document.createElement('div'); sc.className='card';
+  sc.innerHTML = `<h2 style="font-size:14px;margin:0 0 8px;">Subscriptions by month — ${state.retBranch}</h2>`;
+  const tbl=document.createElement('table'); tbl.className='simple'; tbl.style.width='100%';
+  tbl.innerHTML = `<thead><tr><th>Month</th><th style="text-align:right">New</th><th style="text-align:right">Renewals</th><th style="text-align:right">Upgrades</th><th style="text-align:right">Total</th><th style="text-align:right">Amount</th></tr></thead>`;
+  const tb=document.createElement('tbody');
+  (S.months||[]).forEach(m=>{ const a=retAggSub(S.subscribed[m], state.retBranch); const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${retMonthLabel(m)}</td><td style="text-align:right">${a.newCount}</td><td style="text-align:right">${a.renewalCount}</td><td style="text-align:right">${a.upgradeCount}</td><td style="text-align:right">${a.count}</td><td style="text-align:right">${fmtMoney(a.amount).replace('PHP','₱')}</td>`;
+    tb.appendChild(tr); });
+  tbl.appendChild(tb); sc.appendChild(tbl); el.appendChild(sc);
+
+  setTimeout(()=>{ drawRetentionChart(document.getElementById('ret-chart'), agg, svcList); },30);
+}
+
+function drawRetentionChart(canvas, agg, services){
+  if(!canvas || typeof Chart==='undefined') return;
+  if(canvas._chart) canvas._chart.destroy();
+  const rates=services.map(s=>{const c=agg.services[s];return c.due?Math.round(100*c.renewed/c.due):0;});
+  canvas._chart=new Chart(canvas,{type:'bar',
+    data:{labels:services,datasets:[{label:'Retention %',data:rates,backgroundColor:chartPalette(services.length),borderRadius:4}]},
+    options:{responsive:true,maintainAspectRatio:false,
+      plugins:{legend:{display:false},tooltip:{callbacks:{label:c=>' '+c.parsed.y+'% retained'}}},
+      scales:{x:{ticks:{color:'#c9d1d9',font:{size:10}},grid:{display:false}},
+        y:{beginAtZero:true,max:100,ticks:{color:'#c9d1d9',font:{size:10},callback:v=>v+'%'},grid:{color:'rgba(255,255,255,.06)'}}}}});
+}
+
+function renderRetentionImportModal(modal){
+  const head=document.createElement('div'); head.className='modal-head';
+  head.innerHTML=`<h2 style="font-size:16px;">Import to <span style="color:var(--red-ink)">${modal.branch}</span></h2>`;
+  head.appendChild(closeBtn()); modal.appendChild(head);
+  const n=document.createElement('div'); n.className='notice';
+  n.innerHTML=`Importing <strong>${modal.rows.length}</strong> rows from <strong>${escapeHtml(modal.fileName)}</strong>, all tagged as <strong>${modal.branch}</strong>. Make sure this file was exported with the <strong>${modal.branch}</strong> branch selected in Gears.`;
+  modal.appendChild(n);
+  const tbl=document.createElement('table'); tbl.className='simple'; tbl.style.cssText='width:100%;margin-top:8px;';
+  tbl.innerHTML=`<thead><tr><th>Membership/Class</th><th style="text-align:right">Payment</th></tr></thead><tbody>${
+    modal.rows.slice(0,5).map(r=>`<tr><td>${escapeHtml(String(r.membershipClass).slice(0,60))}</td><td style="text-align:right">${escapeHtml(String(r.payment||''))}</td></tr>`).join('')
+  }</tbody>`;
+  modal.appendChild(tbl);
+  const errWrap=document.createElement('div'); errWrap.id='ret-imp-err'; modal.appendChild(errWrap);
+  const row=document.createElement('div'); row.className='action-row'; row.style.marginTop='12px';
+  const cancel=document.createElement('button'); cancel.className='btn ghost'; cancel.type='button'; cancel.textContent='Cancel';
+  cancel.onclick=()=>{ state.modal=null; render(); };
+  const go=document.createElement('button'); go.className='btn primary'; go.type='button'; go.textContent=`Import ${modal.rows.length} rows`;
+  go.onclick=async()=>{
+    go.disabled=true; cancel.disabled=true; go.textContent='Importing…';
+    try{
+      const res=await apiPost('/api/retention/import',{branch:modal.branch,rows:modal.rows});
+      state.modal=null; state.retention=null; render();
+      await loadRetention(); render();
+      const msg=`Imported ${res.inserted} new ${modal.branch} rows (${res.duplicatesIgnored} duplicates skipped).`;
+      const flash=document.getElementById('ret-imp-status'); if(flash) flash.innerHTML=`<span style="color:var(--green-ink,#3fb950)">${escapeHtml(msg)}</span>`;
+    }catch(e){ document.getElementById('ret-imp-err').innerHTML=`<div class="notice err">${escapeHtml(e.message)}</div>`; go.disabled=false; cancel.disabled=false; go.textContent='Try again'; }
+  };
+  row.appendChild(cancel); row.appendChild(go); modal.appendChild(row);
 }
 
 loadAll();

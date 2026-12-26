@@ -143,3 +143,68 @@ expiry = start date + 1 year (confirmed by the owner — no other plan/pricing e
   convention) + `import-members-01.sql` … `import-members-34.sql` (append-only chunks, each
   ending in `select count(*)`). **Not yet run in Supabase** — run the reset file once, then all
   34 chunk files in order, in the SQL Editor.
+
+## Feature: Retention Tracker
+Subscription retention dashboard (new top-level section **below "Sales"**) built on
+monthly/daily "subscription availment" exports from the gym POS ("Gears", the
+"Sales Module Report"). Phase 1 = manual two-button import; Phase 2 (future, agreed) =
+a scheduled GitHub Action driving Gears via browser automation that POSTs to the same
+import endpoint.
+
+### Why two import buttons
+The Gears export carries **no branch column** — it's company-wide, and the Manila vs
+Malabon files export byte-identical (proven: same content hash, same member rows). So
+the branch is chosen at import time: **"Import Manila file" / "Import Malabon file"**
+each tag every row in the chosen file with that branch. Branch-via-members-table lookup
+was tested and found unreliable; rejected.
+
+### Source-data quirks (all handled in `lib/retention.js`)
+- Member + service + duration are embedded in the **Membership/Class** text, e.g.
+  `"GYM ACCESS - 1 month -  Member: Waren Dela Cruz"` (parsed via `indexOf('Member:')`).
+- Martial-arts session plans carry only `"Member: Name"` in Membership/Class with the
+  real plan in the **Item** column + a paired ₱0 "Membership Fee" line → `parseRow`
+  falls back to Item and skips the ₱0/non-subscription lines.
+- **November dates are corrupted**: the day is encoded as the datetime *year* (2001=Nov 1
+  … 2029=Nov 29, always month 10). `decodeDate` maps year-2000 → Nov day (flag
+  `nov-decoded`); undecodable rows (e.g. year 1930) get flag `undecodable` and are shown
+  as a review count on the dashboard.
+- Installments arrive as multiple partial-payment rows per enrollment → `buildSubscriptions`
+  collapses them into **one** subscription (earliest date, summed amount).
+
+### Business rules (confirmed with owner)
+- Match members by Member ID → **name+branch** (no Member ID in this data).
+- Group by **service** (GYM / HIIT / Taekwondo / Muay Thai / Boxing / Personal Training);
+  **duration tracked separately**.
+- **Renewed** = paid again within **31 days** (`GRACE_DAYS`) of expiry. **Upgrade** =
+  higher value (longer duration OR higher-value service, detected by higher amount).
+- Longer plans are "not due" until they expire. Renewed/Upgraded are **auto-computed**,
+  never manual.
+
+### Files
+- `supabase/migration-retention.sql` — additive, creates the `availments` table
+  (branch check Manila/Malabon, member_norm, service, plan_raw, duration_months,
+  is_installment, amount, txn_date, date_flag, unique `dedup_key`, import_batch,
+  `source default 'gears-availments'`) + indexes. Ends in `select count(*)`.
+  **Not yet run in Supabase** — run it once in the SQL Editor.
+- `lib/retention.js` — the engine (ESM): `parseImport(rows, branch)` → records with an
+  occurrence-aware `dedup_key`; `buildSubscriptions`/`tagSubscriptions` (renewal/upgrade/
+  winback tagging); `computeRetention(records)` → `{branches, services, months, dueMonths,
+  subscribed[month][branch][service]={count,amount,newCount,renewalCount,upgradeCount},
+  due[dueMonth][branch][service]={due,renewed,upgrades,churn}, totals}`. Validated against
+  real Oct–Dec data (518 records, 455 subs, 325 members; Nov ~60%, Dec ~42% — Dec partial).
+- `app/api/retention/import/route.js` — POST, `requireSession` + Admin/SuperAdmin; body
+  `{branch, rows}`; chunked upsert (500/chunk) `onConflict:'dedup_key', ignoreDuplicates`.
+- `app/api/retention/summary/route.js` — GET, `requireSession`; paginates `availments`
+  (1000/page) → `computeRetention` → `{...summary, rowCount, dataFlags}`.
+- `public/app.js` — `{key:'retention'}` SECTIONS entry below Sales; `renderRetention`
+  (two import buttons → client XLSX parse → `retentionImport` confirm modal → POST import;
+  then due-month + branch selectors, retention KPI, per-service table + Chart.js bar, and a
+  subscriptions-by-month table).
+
+### Deploy checklist
+1. Run `supabase/migration-retention.sql` in the Supabase SQL Editor. **Not yet run.**
+2. `public/app.js`, `lib/retention.js`, both `/api/retention/*` routes committed on branch
+   `retention-tracker` (PR open; never commit to `main`).
+3. No new Vercel env vars needed (reuses `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY`).
+4. After merge+deploy, smoke test: Import Manila file → confirm modal → dashboard shows
+   subscriptions + retention; repeat for Malabon; switch branch/month selectors.
